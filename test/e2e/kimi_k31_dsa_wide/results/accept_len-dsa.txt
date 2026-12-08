@@ -1,0 +1,7 @@
+mode phase  accept_len  (decode-batch log lines, steady-state: running-req == concurrency)
+dsa          c1-pass1   3.178  (n=93)
+dsa          c2-pass1   3.262  (n=59)
+dsa          c4-pass1   3.291  (n=43)
+dsa          c1-pass2   3.167  (n=96)
+dsa          c2-pass2   3.231  (n=62)
+dsa          c4-pass2   3.248  (n=41)

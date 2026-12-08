@@ -34,6 +34,8 @@ from sgl_amd_mono.common.ops import (
     CM_SYS,
     bf2_f32,
     bf16_pair,
+    bf16_round,
+    hw_exp2,
     ld_i32,
     load_ptr64,
     rsrc,
@@ -113,6 +115,36 @@ def dev_emit(out, ldo, n0, m, n, f32):
             bo.buffer_store(
                 words, r_o, (row * ldo + n0 + col) // 2, mask=ok, cache_modifier=CM_DEV
             )
+
+    return emit
+
+
+def gate_emit(out, gate, ld, n0, m, n, gld=None):
+    """``emit`` of K3's MLA output gate on the V up-projection: out = bf16(bf16(acc) * bf16(sigmoid(gate))), both
+    bf16 row-major [m, ld] (the double rounding of SGLang's ``mla_output_gate`` pair), stored at device scope
+    (o_proj, on another XCD, reads them). ``gate`` has row stride ``gld`` (default ``ld``; the pre half's merged
+    rows are 3808 wide with the gate at column 2112)."""
+    gld = ld if gld is None else gld
+    r_o = rsrc(out, m * ld * 2)
+    r_g = rsrc(gate, m * gld * 2)
+
+    def emit(row, col, v, live):
+        ok = (row < m) & (n0 + col < n)
+        ok = ok if live is None else ok & live
+        off = (fx.min(row, m - 1) * ld + n0 + col) // 2
+        goff = (fx.min(row, m - 1) * gld + n0 + col) // 2
+        gw = fx.Vector(bo.buffer_load(r_g, goff, vec_width=2, dtype=T.i32))
+        g = [*bf2_f32(gw[0]), *bf2_f32(gw[1])]
+        y = [
+            bf16_round(v[i])
+            * bf16_round(fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(g[i] * fx.Float32(-1.4426950408889634))))
+            for i in range(4)
+        ]
+        words = fx.Vector.from_elements(
+            [bf16_pair(y[0], y[1]).bitcast(fx.Int32), bf16_pair(y[2], y[3]).bitcast(fx.Int32)],
+            fx.Int32,
+        )
+        bo.buffer_store(words, r_o, off, mask=ok, cache_modifier=CM_DEV)
 
     return emit
 

@@ -1,0 +1,15 @@
+== Explain in three sentences why the sky is blue.
+
+[reasoning] I need respond exactly three sentences explaining why sky blue. Should be concise accurate. Should think content: Sunlight contains all visible colors, and as it passes through atmosphere, air molecules scatter shorter wavelengths much more strongly than longer wavelengths via Rayleigh scattering. B
+-- usage {'prompt_tokens': 95, 'total_tokens': 295, 'completion_tokens': 200, 'prompt_tokens_details': {'cached_tokens': 0}, 'reasoning_tokens': 200, 'completion_tokens_details': {'reasoning_tokens': 200}}
+
+== Write a Python function that returns the n-th Fibonacci number iteratively.
+
+[reasoning] I need respond to user: "Write a Python function that returns the n-th Fibonacci number iteratively." Should provide code, perhaps explanation, indexing convention. Should decide n-th definition. Common fibonacci(0)=0, fibonacci(1)=1, iterative O(n), O(1). Validate n nonnegative integer? Could inclu
+-- usage {'prompt_tokens': 100, 'total_tokens': 300, 'completion_tokens': 200, 'prompt_tokens_details': {'cached_tokens': 0}, 'reasoning_tokens': 200, 'completion_tokens_details': {'reasoning_tokens': 200}}
+
+== List the planets of the solar system in order from the sun, comma-separated.
+Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune
+[reasoning] I need respond list planets order from sun comma-separated. Should consider identity irrelevant. Should be concise. Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune. Ensure no extra. User English. Respond exactly.
+-- usage {'prompt_tokens': 101, 'total_tokens': 178, 'completion_tokens': 77, 'prompt_tokens_details': {'cached_tokens': 64}, 'reasoning_tokens': 50, 'completion_tokens_details': {'reasoning_tokens': 50}}
+

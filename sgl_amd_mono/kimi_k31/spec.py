@@ -84,7 +84,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     unmerged = [
         i
         for i in covered
-        if getattr(layers[i].self_attn, "_qkvgbfa_layer", None) is None
+        if wide._kind(layers[i]) == "kda"
+        and getattr(layers[i].self_attn, "_qkvgbfa_layer", None) is None
     ]
     if unmerged:
         reasons.append(f"layers {unmerged}: the KDA in_proj is not merged")

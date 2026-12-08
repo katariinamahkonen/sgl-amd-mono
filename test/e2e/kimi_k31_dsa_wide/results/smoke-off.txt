@@ -1,0 +1,15 @@
+== Explain in three sentences why the sky is blue.
+
+[reasoning] I need respond exactly three sentences explaining why sky blue. Should be concise accurate. Should think content: Sunlight contains all visible colors, and as it passes through atmosphere, air molecules scatter shorter wavelengths much more strongly than longer wavelengths via Rayleigh scattering. B
+-- usage {'prompt_tokens': 95, 'total_tokens': 295, 'completion_tokens': 200, 'prompt_tokens_details': {'cached_tokens': 0}, 'reasoning_tokens': 200, 'completion_tokens_details': {'reasoning_tokens': 200}}
+
+== Write a Python function that returns the n-th Fibonacci number iteratively.
+
+[reasoning] I need respond to user: "Write a Python function that returns the n-th Fibonacci number iteratively." Should provide code, perhaps explanation, complexity. Should decide indexing convention. Usually fib(0)=0 fib(1)=1. Iterative. Validate n nonnegative integer? Could include TypeError? Keep concise. 
+-- usage {'prompt_tokens': 100, 'total_tokens': 300, 'completion_tokens': 200, 'prompt_tokens_details': {'cached_tokens': 0}, 'reasoning_tokens': 200, 'completion_tokens_details': {'reasoning_tokens': 200}}
+
+== List the planets of the solar system in order from the sun, comma-separated.
+Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune
+[reasoning] I need respond simple list planets order from sun comma-separated. Should consider identity irrelevant. Should have exact: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune. No extra. Ensure comma-separated. Could include period? User asks list. Respond just list.
+-- usage {'prompt_tokens': 101, 'total_tokens': 188, 'completion_tokens': 87, 'prompt_tokens_details': {'cached_tokens': 64}, 'reasoning_tokens': 60, 'completion_tokens_details': {'reasoning_tokens': 60}}
+

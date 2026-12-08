@@ -162,6 +162,32 @@ def bf16_emit(out, ldo, n0, m, n):
     return emit
 
 
+def split_emit(out_lo, out_hi, cut, ld_lo, ld_hi, n0, m, n):
+    """``emit`` storing bf16 of an [m, n] result as two row-major tensors: columns < ``cut`` to ``out_lo``
+    ([m, ld_lo], ld_lo = cut), the rest to ``out_hi`` ([m, ld_hi], ld_hi = n - cut). The tile at ``n0`` must not
+    straddle the cut (it is the cut's divisor): the destination is chosen once per tile."""
+    lo = n0 < cut
+    out = lo.select(out_lo, out_hi)
+    ldo = lo.select(fx.Int32(ld_lo), fx.Int32(ld_hi))
+    c0 = lo.select(n0, n0 - cut)
+    nn = lo.select(fx.Int32(cut), fx.Int32(n - cut))
+    r_o = rsrc(out, m * max(ld_lo, ld_hi) * 2)  # sized: a masked store is an out-of-range offset
+
+    def emit(row, col, v, live):
+        words = fx.Vector.from_elements(
+            [
+                bf16_pair(v[0], v[1]).bitcast(fx.Int32),
+                bf16_pair(v[2], v[3]).bitcast(fx.Int32),
+            ],
+            fx.Int32,
+        )
+        ok = (row < m) & (c0 + col < nn)
+        ok = ok if live is None else ok & live
+        bo.buffer_store(words, r_o, (row * ldo + c0 + col) // 2, mask=ok)
+
+    return emit
+
+
 def f32_emit(out, ldo, n0, m, n):
     """``emit`` storing f32 partials into the row-major [m, ldo] at ``out``."""
     r_o = rsrc(out, m * ldo * 4)

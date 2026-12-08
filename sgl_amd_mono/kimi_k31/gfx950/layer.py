@@ -17,7 +17,7 @@ import dataclasses
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr, gpu, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
@@ -40,11 +40,12 @@ from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import red_words
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
+    gate_emit,
     _arrive_all,
     _push_band_flag,
     dev_emit,
 )
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
+from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, split_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
 from sgl_amd_mono.kimi_k31.plan import Plan
 
@@ -52,7 +53,9 @@ SOURCES = kernel_sources(__name__)
 
 TP, H, SL, LAT, LSL = coll.TP, pre.H, pre.SL, pre.LAT, pre.LSL
 KO = post.KO
-# timeline marks: a CTA passes mark k when it has finished its tasks of that stage
+# timeline marks: a CTA passes mark k when it has finished its tasks of that stage. The "ready" marks (from
+# index 14) are set when the CTA's first task of that stage has its inputs (right after its wait), so the gap
+# to the stage's end mark is the stage's work and the gap from the previous mark is its wait.
 MARKS = (
     "start",
     "t1 push",
@@ -68,6 +71,11 @@ MARKS = (
     "situ",
     "sdown",
     "end",
+    "t1 up ready",
+    "t3 in_proj ready",
+    "t4 oproj ready",
+    "t6 front ready",
+    "sdown ready",
 )
 TL_POINTS = len(MARKS)
 
@@ -88,20 +96,42 @@ class LayerCfg:
         )
 
 
-def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False):
+def plan(
+    m,
+    cfg,
+    L,
+    nvb_a,
+    nvb_m,
+    nf,
+    capture=False,
+    timeline=False,
+    post_only=False,
+    dsa_pre=False,
+    nin=None,
+    vup=False,
+    vcfg="",
+):
     """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift)."""
-    pp = pre.plan(m, cfg.up, cfg.inp, k1.NPROJ, nvb_a, L, True)
+    pp = pre.plan(m, cfg.up, cfg.inp, k1.NPROJ if nin is None else nin, nvb_a, L, True)
     po = post.plan(m, cfg.oproj, cfg.front, nf, nvb_m)
     p = Plan()
     for r in pp.regions:
         p.region(r.name, r.nbytes, r.peer)
     p.region("kdone", (m // L) * k1.NH * 8, peer=False)
+    if vup:
+        p.region("vrdy", m * vup_tiles(m, cfg, vcfg)[1] * 8, peer=False)
     for r in po.regions:
         p.region("o_" + r.name, r.nbytes, r.peer)
-    for s in pp.stages:
+    for s in () if post_only else pp.stages:
         p.stage(s.name, s.tasks, s.waits_on, s.all_ranks)
+    if vup:
+        p.stage("vup", vup_tiles(m, cfg, vcfg)[2])
     for s in po.stages:
-        waits = tuple(w for w in s.waits_on) + (("kda",) if s.name == "oproj" else ())
+        waits = tuple(w for w in s.waits_on) + (
+            ("kda",) if s.name == "oproj" and not post_only else ()
+        ) + (
+            ("vup",) if s.name == "oproj" and vup else ()
+        )
         p.stage(
             s.name if s.name != "seam" else "mseam",
             s.tasks,
@@ -129,9 +159,40 @@ def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False):
         p.region("cap", m * H * 2)
         p.region("capf", TP * m * 8)
         p.stage("capture", m, waits_on=("seam",), all_ranks=True)
+    if dsa_pre:
+        p.region("qrdy", m * 8, peer=False)
+        go = cfg.oproj
+        p.stage("qnorm", m, waits_on=("inproj",))
+        p.stage("dproj2", ((m + go.bm - 1) // go.bm) * (DP_N2 // go.bn) * go.ks, waits_on=("qnorm",))
     if timeline:
         p.region("tl", BLOCKS * TL_POINTS * 8, peer=False)
     return p.check(), pp, po
+
+
+def vup_shape(cfg, vcfg):
+    """The V up-projection's tile (bm, wm, wn): ``vcfg`` ("bm:wm:wn", a build parameter must be a scalar) or
+    o_proj's; 16 columns a wave, so bn = 16 wn."""
+    if vcfg:
+        return tuple(int(v) for v in vcfg.split(":"))
+    return cfg.oproj.bm, cfg.oproj.wm, cfg.oproj.wn
+
+
+def vup_tiles(m, cfg, vcfg=None):
+    """The V up-projection's tiles: (columns a tile, tiles a row block, tasks); a head's 128 columns are
+    128 / bn tiles."""
+    bm, _, wn = vup_shape(cfg, vcfg)
+    bn = 16 * wn
+    nvt = k1.NH * (k1.HD // bn)
+    return bn, nvt, ((m + bm - 1) // bm) * nvt
+
+
+@flyc.jit
+def _vup_wait(c, vrdy, m0, bm, m, t0, nt, nvt):
+    """Wait for the V up-projection's tiles t0 .. t0 + nt of rows m0 .. m0 + bm."""
+    rows = fx.min(m0 + bm, m) - m0
+    for i in range(c["tid"], rows * nt, THREADS):
+        c["poll"]([(vrdy, (m0 + i // nt) * nvt + t0 + i % nt, 1)])
+    gpu.barrier()
 
 
 @flyc.jit
@@ -145,6 +206,33 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 
 
 _BUILDS: dict = {}
+DP_N1, DP_N2 = 3808, 6400  # dsa_pre: stage 1 rows (qkv_a 2112 | g_proj 1536 | idx wk 128 | idx weights 32), stage 2 rows (q_b 2304 | idx wq_b 4096)
+# dsa_pre's outputs, SGLang's ``_mono_pre`` tensors, in one arena of row-major bf16 [m, width] regions (bucket rows m;
+# SGLang takes ``[:rows]`` of each). ``lat`` = kv latent 512 | k_pe 64, ``gate`` = g_proj (Q's V up reads it), ``idxk`` /
+# ``idxw`` = the indexer's k (128) and weights (32), ``q`` = q_b (12 x 192), ``idxq`` = the indexer's q (32 x 128),
+# ``qlora`` / ``knope`` = the normed q (1536) / kv (512) latent
+ARENA_COLS = (
+    ("lat", 576),
+    ("gate", 1536),
+    ("idxk", 128),
+    ("idxw", 32),
+    ("q", 2304),
+    ("idxq", 4096),
+    ("qlora", 1536),
+    ("knope", 512),
+)
+ARENA_Q = 2304  # stage 2's cut between ``q`` and ``idxq``
+
+
+def arena_layout(m):
+    """({region: byte offset}, total bytes) of dsa_pre's arena for ``m`` rows (regions 256 B aligned)."""
+    offs, o = {}, 0
+    for name, w in ARENA_COLS:
+        offs[name] = o
+        o += (m * w * 2 + 255) // 256 * 256
+    return offs, o
+
+
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
 
@@ -161,6 +249,7 @@ def kda_layer(
     launches=1,
     eps=1e-5,
     eps_n=1e-5,
+    qk_eps=1e-5,
     kpt=16,
     capture=False,
     t1=True,
@@ -170,8 +259,25 @@ def kda_layer(
     front_rows=None,
     up_norm=False,
     sort=False,
+    post_only=False,
+    dsa_pre=False,
+    nin_rows=None,
+    vup=False,
+    vcfg="",
+    gate_ld=0,
 ):
-    """Build the layer launch; returns (launch, plan). Arguments: the pre half's
+    """Build the layer launch; returns (launch, plan). ``post_only``: only the post half (o_proj -> RS ->
+    MLP seam -> MoE front -> route -> shared down); ``core`` (the o_proj input) and ``mid`` (the prefix after the
+    MoE tail) are inputs the caller has filled, and no stage waits for the pre half or KDA. ``vup`` (with ``post_only``): a DSA
+    layer's post half from the sparse MLA output: a V up-projection + output gate stage first fills ``core``; its inputs
+    use arguments of the other builds (layer_bench --vup): lat_p = attn (bf16 [rows, 12 * 512]; ``rows`` in the cap_ld slot:
+    the valid rows, >= 1, a row past it replicates the last valid one), sh_p = gate (bf16 [m, 1536]), w_ip = w_vc (bf16
+    [1536, 512]); ``gate_ld``: the gate's row stride (0: KO), e.g. 1536 with sh_p at the pre half's arena ``gate`` region.
+    ``dsa_pre``: a DSA layer's pre half: the tail, the seam, stage 1 (``nin_rows`` = DP_N1 stacked MLA projection rows in
+    ``w_ip``), a q / kv RMSNorm and stage 2 (q_b | wq_b); no KDA, no post half. Its outputs go to ``arena_layout(m)``'s regions
+    of one buffer, the sh_out argument (what SGLang's ``_mono_pre`` reads: ``lat`` / ``gate`` / ``idxk`` / ``idxw`` from stage 1,
+    ``q`` / ``idxq`` from stage 2, ``qlora`` / ``knope`` the normed q / kv latent); w_ln = the q | kv norm weights (bf16 [2048]),
+    wo = stage 2's weights [DP_N2, 1536]. Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
     merge, bf16 [m, 6288] zeroed once), acc_u (bf16 [m, 896] zeroed once)), mid
     (the prefix after the MoE tail, [m, 896]), kda_tab (``pre.kda_table``; its
@@ -216,6 +322,7 @@ def kda_layer(
         launches,
         eps,
         eps_n,
+        qk_eps,
         kpt,
         capture,
         t1,
@@ -225,9 +332,16 @@ def kda_layer(
         front_rows,
         up_norm,
         sort,
+        post_only,
+        dsa_pre,
+        nin_rows,
+        vup,
+        vcfg,
+        gate_ld,
     )
     if key in _BUILDS:
         return _BUILDS[key]
+    t1 = t1 and not post_only  # no MoE tail (T1) in a post-only build
     gu, gi, go, gf, gs = cfg.up, cfg.inp, cfg.oproj, cfg.front, cfg.sdown
     assert (
         nf == mf.NF
@@ -243,7 +357,9 @@ def kda_layer(
     assert not sort or m <= mf.SORT_MAX_ROWS, m
     # the up and in_proj finishes read and zero linbf tiles
     assert gu.ks > 1 and gi.ks > 1
-    pl, pp, po = plan(m, cfg, L, nvb_a, nvb_m, nf, capture, timeline)
+    pl, pp, po = plan(
+        m, cfg, L, nvb_a, nvb_m, nf, capture, timeline, post_only, dsa_pre, nin_rows, vup, vcfg
+    )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
     half = max(half, half_bytes)
@@ -254,7 +370,7 @@ def kda_layer(
     post_offs = {r.name: offs["o_" + r.name] for r in po.regions if r.peer}
     fo = 2 * half
     state_len = L + k1.CONV_W - 1
-    nin = k1.NPROJ
+    nin = k1.NPROJ if nin_rows is None else nin_rows
     # pre half
     rb_u, ct_u = gu.bm // gu.ks, SL // gu.bn
     ktu, kti = LAT // gu.ks, H // gi.ks
@@ -270,6 +386,16 @@ def kda_layer(
     tno, tmo = H // go.bn, (m + go.bm - 1) // go.bm
     tnf, tmf = (nf + gf.bn - 1) // gf.bn, (m + gf.bm - 1) // gf.bm
     n_o, n_f = tmo * tno * go.ks, tmf * tnf * gf.ks
+    vbm, vwm, vwn = vup_shape(cfg, vcfg)
+    assert not (vup and capture)  # the cap_ld slot carries a vup build's valid rows
+    assert not vup or (post_only and vwm * vwn == 8 and 128 % (16 * vwn) == 0 and KO == k1.NH * k1.HD)
+    vbn, nvt, n_v = vup_tiles(m, cfg, vcfg) if vup else (0, 0, 0)
+    tn2 = DP_N2 // go.bn
+    n2 = ((m + go.bm - 1) // go.bm) * tn2 * go.ks if dsa_pre else 0
+    assert not dsa_pre or (go.ks == 1 and DP_N2 % go.bn == 0 and nin == DP_N1)
+    # a tile has one arena destination: stage 1's cuts (multiples of 64) and stage 2's (2304) are tile boundaries
+    assert not dsa_pre or (64 % gi.bn == 0 and ARENA_Q % go.bn == 0), (gi.bn, go.bn)
+    ar = arena_layout(m)[0]
     cnt_i = tmu * tnu
     cnt_o = cnt_i + tmi * tni
     cnt_f = cnt_o + tmo * tno
@@ -303,6 +429,8 @@ def kda_layer(
     assert not sort or BLOCKS - m - 1 - mf.SORT_HELPERS >= max(m, n_s), (m, n_s)
     gems = (gu, gi, go, gf, gs)
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
+    if vup:
+        bmx, bnx = max(bmx, vbm), max(bnx, vbn)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
     kwl = kdaw.lds_floats(L)
 
@@ -346,10 +474,13 @@ def kda_layer(
     name = (
         f"k31_kda_layer_m{m}_{'_'.join('x'.join(map(str, g)) for g in cfg.key())}_L{L}_n{nf}_a{nvb_a}{int(write_a)}"
         f"_m{nvb_m}{int(write_m)}of{nbk}_l{launches}_p{kpt}_c{int(capture)}_t{int(t1)}_r{int(restart)}"
-        + ("_tl" if timeline else "")
+        + (f"_tl{TL_POINTS}" if timeline else "")
         + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
         + ("_un" if up_norm else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
+        + ("_po" if post_only else "")
+        + (f"_dp{qk_eps:g}".replace(".", "p").replace("-", "m") if dsa_pre else "")
+        + (("_vu" + (vcfg or "").replace(":", "x") + (f"g{gate_ld}" if gate_ld else "")) if vup else "")
         + "_cs_pH_rp"
     )
 
@@ -452,6 +583,8 @@ def kda_layer(
                 m0 = (tile // tnu) * gu.bm
                 n0 = (tile % tnu) * gu.bn
                 pre._rows_wait(ca, "lagf_own", m0, gu.bm, m, (sk * ktu) // LSL, nown_u)
+                if task == bid:
+                    stamp(timeline, tls, tid, 14)
                 pre._row_rms(ca, m0, gu.bm, m, eps_n, rmsl)
                 e_, add = atomic_lin(a.acc_u, SL, n0, m, SL, True)
 
@@ -503,7 +636,7 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 2)
             # ---- T2: attention seam
-            for row in range(bid, m, BLOCKS):
+            for row in range(bid, 0 if post_only else m, BLOCKS):
                 a2 = ka("mid", "bank", "cw_a", "w_in", "scratch")
                 pre._seam(
                     ca,
@@ -528,13 +661,17 @@ def kda_layer(
             # ---- T3: in_proj -> KDA
             xa = ca["ag_own"].value
             f0 = first_task(bid, max(BLOCKS - n_i, 0))
-            for task in range(f0, n_i, BLOCKS):
+            for task in range(f0, 0 if post_only else n_i, BLOCKS):
                 sk = task % gi.ks
                 tile = task // gi.ks
                 m0 = (tile // tni) * gi.bm
                 n0 = (tile % tni) * gi.bn
                 pre._rows_wait(ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i)
-                a3 = ka("w_ip", "ip_buf", "cnt", "scratch")
+                if task == f0:
+                    stamp(timeline, tls, tid, 15)
+                a3 = ka(
+                    "w_ip", "ip_buf", "cnt", "scratch", *(("sh_out",) if dsa_pre else ())
+                )
                 mma_tile(
                     tid,
                     xa,
@@ -567,340 +704,488 @@ def kda_layer(
                     CNT_STRIDE,
                 )
                 rbi = gi.bm // gi.ks
-                pre._finish_proj(
-                    ca,
-                    a3.ip_buf,
-                    m,
-                    nin,
-                    m0 + sk * rbi,
-                    rbi,
-                    n0,
-                    gi.bn,
-                    gi.ks,
-                    sr(a3, "proj"),
-                )
-            stamp(timeline, tls, tid, 4)
-            a = ka("kda_tab", "scratch")
-            proj, kdone = sr(a, "proj"), sr(a, "kdone")
-            ca.update(
-                {
-                    "S": m,
-                    "L": L,
-                    "SL": state_len,
-                    "lane": tid % 64,
-                    "wave": tid // 64,
-                    "lb": -5.0,
-                    "onorm_eps": eps_n,
-                    "proj": proj,
-                    "args": pre._kda_args(a.kda_tab),
-                    "kdone": kdone,
-                }
-            )
-            kdaw.kda_heads(ca, st.kw.peek().v.ptr, 0, kpt)
-            stamp(timeline, tls, tid, 5)
-            # ---- T4: o_proj (core_out of this launch)
-            for task in range(bid, n_o, BLOCKS):
-                sk = task % go.ks
-                tile = task // go.ks
-                m0 = (tile // tno) * go.bm
-                n0 = (tile % tno) * go.bn
-                _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
-                a4 = ka("core", "wo", "acc_o", "cnt")
-                mma_tile(
-                    tid,
-                    a4.core,
-                    KO,
-                    m,
-                    m0,
-                    a4.wo,
-                    KO,
-                    H,
-                    n0,
-                    sk * kto,
-                    kto,
-                    go.bm,
-                    go.bn,
-                    go.wm,
-                    go.wn,
-                    lds.xs.ptr,
-                    lds.ws.ptr,
-                    dev_emit(a4.acc_o, H, n0, m, H, False) if go.ks == 1 else None,
-                    DEPTH,
-                    None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True),
-                    cl,
-                    CM_DEV,
-                )
-                _arrive_all(
-                    tid,
-                    a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
-                    tile,
-                    go.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
-                _push_band_flag(
-                    co,
-                    a4.acc_o,
-                    m,
-                    H,
-                    m0 + sk * rb_o,
-                    rb_o,
-                    n0,
-                    go.bn,
-                    go.ks,
-                    "linbf",
-                    SL,
-                    piece,
-                )
-            stamp(timeline, tls, tid, 6)
-            # ---- T5: RS + residual, MLP seam
-            for piece in range(bid, ((m + rb_o - 1) // rb_o) * ct_o, BLOCKS):
-                a5 = ka("mid", "prefix_out", "scratch")
-                post._rs_piece(
-                    co,
-                    piece,
-                    m,
-                    SL,
-                    rb_o,
-                    go.bn,
-                    None if restart else a5.mid,
-                    a5.prefix_out,
-                    sr(a5, "o_pdone"),
-                    False,
-                    None,
-                    False,
-                    CM_DEV,
-                    H,
-                )
-            stamp(timeline, tls, tid, 7)
-            for row in range(bid, m, BLOCKS):
-                a5r = ka("prefix_out", "bank", "cw_m", "w_ln", "scratch")
-                post._seam_row(
-                    co,
-                    row,
-                    m,
-                    SL,
-                    rb_o,
-                    ct_o,
-                    nvb_m,
-                    nbk,
-                    a5r.prefix_out,
-                    a5r.bank,
-                    a5r.cw_m,
-                    a5r.w_ln,
-                    eps,
-                    sr(a5r, "o_pdone"),
-                    red,
-                    write_m,
-                    False,
-                    None,
-                    False,
-                    CM_DEV if write_a else 0,
-                    H,
-                )
-            stamp(timeline, tls, tid, 8)
-            # ---- T6: MoE front
-            xm = co["ag_own"].value
-            g0 = first_task(bid, max(BLOCKS - n_f, 0))
-            for task in range(g0, n_f, BLOCKS):
-                sk = task % gf.ks
-                tile = task // gf.ks
-                m0 = (tile // tnf) * gf.bm
-                n0 = (tile % tnf) * gf.bn
-                post._front_wait(
-                    co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
-                )
-                a6 = ka("wf", "cnt", "scratch")
-                fbuf = sp(a6, "fbuf")
-                mma_tile(
-                    tid,
-                    xm,
-                    H,
-                    m,
-                    m0,
-                    a6.wf,
-                    H,
-                    nf,
-                    n0,
-                    sk * ktf,
-                    ktf,
-                    gf.bm,
-                    gf.bn,
-                    gf.wm,
-                    gf.wn,
-                    lds.xs.ptr,
-                    lds.ws.ptr,
-                    None,
-                    DEPTH,
-                    atomic_lin(fbuf, nf, n0, m, nf, False),
-                    cl,
-                    wrow=wrow_f,
-                )
-                _arrive_all(
-                    tid,
-                    a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
-                    tile,
-                    gf.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                r0 = m0 + sk * rbf
-                mf.finish_front(
-                    cf,
-                    fbuf,
-                    sp(a6, "sgu"),
-                    m,
-                    r0,
-                    rbf,
-                    n0,
-                    gf.bn,
-                    r0 // rbf,
-                    n0 // gf.bn,
-                    nbf,
-                    sr(a6, "smark"),
-                    tnf,
-                )
-            stamp(timeline, tls, tid, 9)
-            # ---- T6 tail: routing + latent for the experts, shared SiTU + down
-            for row in range(bid, m, BLOCKS):
-                if const_expr(sort):
-                    a7 = ka(
-                        "bias",
-                        "lat_out",
-                        "topk_ids",
-                        "topk_w",
-                        "logits_out",
-                        "sh_out",
-                        "sort_buf",
-                        "cnt",
-                    )
-                    mf.route_row(
-                        cf,
-                        row,
+                if const_expr(dsa_pre):
+                    pre._finish_proj_arena(
+                        ca,
+                        a3.ip_buf,
+                        a3.sh_out,
+                        ar["lat"],
+                        ar["gate"],
+                        ar["idxk"],
+                        ar["idxw"],
                         m,
-                        rbf,
-                        nbf,
-                        gf.bn,
-                        a7.bias,
-                        a7.lat_out,
-                        a7.topk_ids,
-                        a7.topk_w,
-                        a7.logits_out,
-                        qout=(
-                            a7.sort_buf + fx.Int64(lay_s["offs"]["q"])
-                            if sort_q
-                            else None
-                        ),
-                        tscale=(
-                            a7.sort_buf + fx.Int64(lay_s["offs"]["ts"])
-                            if sort_q
-                            else None
-                        ),
-                        moe_out=a7.sh_out - fx.Int64(m * mf.LAT * 2),
-                        cnt=a7.cnt,
-                        cnt_word=w_rt,
+                        nin,
+                        m0 + sk * rbi,
+                        rbi,
+                        n0,
+                        gi.bn,
+                        gi.ks,
+                        sr(a3, "proj"),
                     )
                 else:
-                    a7 = ka("bias", "lat_out", "topk_ids", "topk_w", "logits_out")
-                    mf.route_row(
+                    pre._finish_proj(
+                        ca,
+                        a3.ip_buf,
+                        m,
+                        nin,
+                        m0 + sk * rbi,
+                        rbi,
+                        n0,
+                        gi.bn,
+                        gi.ks,
+                        sr(a3, "proj"),
+                    )
+            stamp(timeline, tls, tid, 4)
+            if const_expr(not (post_only or dsa_pre)):
+                a = ka("kda_tab", "scratch")
+                proj, kdone = sr(a, "proj"), sr(a, "kdone")
+                ca.update(
+                    {
+                        "S": m,
+                        "L": L,
+                        "SL": state_len,
+                        "lane": tid % 64,
+                        "wave": tid // 64,
+                        "lb": -5.0,
+                        "onorm_eps": eps_n,
+                        "proj": proj,
+                        "args": pre._kda_args(a.kda_tab),
+                        "kdone": kdone,
+                    }
+                )
+                kdaw.kda_heads(ca, st.kw.peek().v.ptr, 0, kpt)
+            if const_expr(dsa_pre):
+                # ---- DSA pre half, stage 1b: q / kv RMSNorm of the stage-1 latent (a row a task); marks 5 = its end
+                a = ka("scratch")
+                ca.update({"proj": sr(a, "proj")})
+                for row in range(bid, m, BLOCKS):
+                    a5n = ka("w_ln", "sh_out", "scratch")
+                    pre._qkv_norm_row(
+                        ca,
+                        row,
+                        m,
+                        a5n.w_ln,
+                        a5n.sh_out + fx.Int64(ar["qlora"]),
+                        a5n.sh_out + fx.Int64(ar["knope"]),
+                        sr(a5n, "qrdy"),
+                        red,
+                        qk_eps,  # SGLang's q_a_layernorm / kv_a_layernorm eps (config.rms_norm_eps)
+                    )
+            if const_expr(vup):
+                # ---- V up-projection + output gate (SGLang's kernels 19 and 21 of a DSA layer): the sparse MLA output
+                # attn (lat_p, bf16 [m, NH * KV]) @ w_vc (w_ip, bf16 [NH * 128, KV], row = head * 128 + j) per head,
+                # x sigmoid(gate) (sh_p, bf16 [m, KO]) -> core, o_proj's input. A task is a tile of 16 wn columns a wave
+                # of one row block; its flag (row, tile) lets o_proj start on the heads it reads.
+                g0v = first_task(bid, max(BLOCKS - n_v, 0))
+                for task in range(g0v, n_v, BLOCKS):
+                    m0 = (task // nvt) * vbm
+                    t = task % nvt
+                    n0 = t * vbn
+                    head = n0 // k1.HD
+                    av = ka("lat_p", "sh_p", "w_ip", "core", "scratch", "cap_ld")
+                    mma_tile(
+                        tid,
+                        av.lat_p + fx.Int64(head) * (pre.KVLORA * 2),
+                        k1.NH * pre.KVLORA,
+                        av.cap_ld,  # valid attn rows (cap_ld slot): rows past it replicate the last valid row
+                        m0,
+                        av.w_ip,
+                        pre.KVLORA,
+                        KO,
+                        n0,
+                        0,
+                        pre.KVLORA,
+                        vbm,
+                        vbn,
+                        vwm,
+                        vwn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        gate_emit(av.core, av.sh_p, KO, n0, m, KO, gate_ld or KO),
+                        DEPTH,
+                        None,
+                        cl,
+                        0,
+                    )
+                    rocdl.s_waitcnt(vmcnt=0)
+                    gpu.barrier()
+                    if tid < fx.min(m0 + vbm, m) - m0:
+                        ca["put"](sr(av, "vrdy"), (m0 + tid) * nvt + t, fx.Int32(1))
+            stamp(timeline, tls, tid, 5)
+            if const_expr(dsa_pre):
+                # ---- stage 2: q_b | wq_b over the normed q latent (ks 1: plain bf16 stores); marks 16 = first task's
+                # input seen, 6 = its end
+                a6q = ka("scratch")
+                qrdy = sr(a6q, "qrdy")
+                for task in range(bid, n2, BLOCKS):
+                    tile = task // go.ks
+                    m0 = (tile // tn2) * go.bm
+                    n0 = (tile % tn2) * go.bn
+                    rows = fx.min(m0 + go.bm, m) - m0
+                    if tid < rows:
+                        ca["poll"]([(qrdy, m0 + tid, 1)])
+                    gpu.barrier()
+                    if task == bid:
+                        stamp(timeline, tls, tid, 16)
+                    a6 = ka("sh_out", "wo")
+                    mma_tile(
+                        tid,
+                        a6.sh_out + fx.Int64(ar["qlora"]),
+                        pre.QLORA,
+                        m,
+                        m0,
+                        a6.wo,
+                        pre.QLORA,
+                        DP_N2,
+                        n0,
+                        0,
+                        pre.QLORA,
+                        go.bm,
+                        go.bn,
+                        go.wm,
+                        go.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        split_emit(
+                            a6.sh_out + fx.Int64(ar["q"]),
+                            a6.sh_out + fx.Int64(ar["idxq"]),
+                            ARENA_Q,
+                            ARENA_Q,
+                            DP_N2 - ARENA_Q,
+                            n0,
+                            m,
+                            DP_N2,
+                        ),
+                        DEPTH,
+                        None,
+                        cl,
+                        CM_DEV,
+                    )
+                stamp(timeline, tls, tid, 6)
+            if const_expr(not dsa_pre):
+                # ---- T4: o_proj (core_out of this launch)
+                for task in range(bid, n_o, BLOCKS):
+                    sk = task % go.ks
+                    tile = task // go.ks
+                    m0 = (tile // tno) * go.bm
+                    n0 = (tile % tno) * go.bn
+                    if const_expr(vup):
+                        _vup_wait(
+                            ca,
+                            sr(ka("scratch"), "vrdy"),
+                            m0,
+                            go.bm,
+                            m,
+                            (sk * kto) // vbn,
+                            kto // vbn,
+                            nvt,
+                        )
+                    if const_expr(not post_only):
+                        _heads_wait(
+                            ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD
+                        )
+                    if task == bid:
+                        stamp(timeline, tls, tid, 16)
+                    a4 = ka("core", "wo", "acc_o", "cnt")
+                    mma_tile(
+                        tid,
+                        a4.core,
+                        KO,
+                        m,
+                        m0,
+                        a4.wo,
+                        KO,
+                        H,
+                        n0,
+                        sk * kto,
+                        kto,
+                        go.bm,
+                        go.bn,
+                        go.wm,
+                        go.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        dev_emit(a4.acc_o, H, n0, m, H, False) if go.ks == 1 else None,
+                        DEPTH,
+                        None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True),
+                        cl,
+                        CM_DEV,
+                    )
+                    _arrive_all(
+                        tid,
+                        a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
+                        tile,
+                        go.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
+                    _push_band_flag(
+                        co,
+                        a4.acc_o,
+                        m,
+                        H,
+                        m0 + sk * rb_o,
+                        rb_o,
+                        n0,
+                        go.bn,
+                        go.ks,
+                        "linbf",
+                        SL,
+                        piece,
+                    )
+                stamp(timeline, tls, tid, 6)
+                # ---- T5: RS + residual, MLP seam
+                for piece in range(bid, ((m + rb_o - 1) // rb_o) * ct_o, BLOCKS):
+                    a5 = ka("mid", "prefix_out", "scratch")
+                    post._rs_piece(
+                        co,
+                        piece,
+                        m,
+                        SL,
+                        rb_o,
+                        go.bn,
+                        None if restart else a5.mid,
+                        a5.prefix_out,
+                        sr(a5, "o_pdone"),
+                        False,
+                        None,
+                        False,
+                        CM_DEV,
+                        H,
+                    )
+                stamp(timeline, tls, tid, 7)
+                for row in range(bid, m, BLOCKS):
+                    a5r = ka("prefix_out", "bank", "cw_m", "w_ln", "scratch")
+                    post._seam_row(
+                        co,
+                        row,
+                        m,
+                        SL,
+                        rb_o,
+                        ct_o,
+                        nvb_m,
+                        nbk,
+                        a5r.prefix_out,
+                        a5r.bank,
+                        a5r.cw_m,
+                        a5r.w_ln,
+                        eps,
+                        sr(a5r, "o_pdone"),
+                        red,
+                        write_m,
+                        False,
+                        None,
+                        False,
+                        CM_DEV if write_a else 0,
+                        H,
+                    )
+                stamp(timeline, tls, tid, 8)
+                # ---- T6: MoE front
+                xm = co["ag_own"].value
+                g0 = first_task(bid, max(BLOCKS - n_f, 0))
+                for task in range(g0, n_f, BLOCKS):
+                    sk = task % gf.ks
+                    tile = task // gf.ks
+                    m0 = (tile // tnf) * gf.bm
+                    n0 = (tile % tnf) * gf.bn
+                    post._front_wait(
+                        co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
+                    )
+                    if task == g0:
+                        stamp(timeline, tls, tid, 17)
+                    a6 = ka("wf", "cnt", "scratch")
+                    fbuf = sp(a6, "fbuf")
+                    mma_tile(
+                        tid,
+                        xm,
+                        H,
+                        m,
+                        m0,
+                        a6.wf,
+                        H,
+                        nf,
+                        n0,
+                        sk * ktf,
+                        ktf,
+                        gf.bm,
+                        gf.bn,
+                        gf.wm,
+                        gf.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        None,
+                        DEPTH,
+                        atomic_lin(fbuf, nf, n0, m, nf, False),
+                        cl,
+                        wrow=wrow_f,
+                    )
+                    _arrive_all(
+                        tid,
+                        a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
+                        tile,
+                        gf.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    r0 = m0 + sk * rbf
+                    mf.finish_front(
+                        cf,
+                        fbuf,
+                        sp(a6, "sgu"),
+                        m,
+                        r0,
+                        rbf,
+                        n0,
+                        gf.bn,
+                        r0 // rbf,
+                        n0 // gf.bn,
+                        nbf,
+                        sr(a6, "smark"),
+                        tnf,
+                    )
+                stamp(timeline, tls, tid, 9)
+                # ---- T6 tail: routing + latent for the experts, shared SiTU + down
+                for row in range(bid, m, BLOCKS):
+                    if const_expr(sort):
+                        a7 = ka(
+                            "bias",
+                            "lat_out",
+                            "topk_ids",
+                            "topk_w",
+                            "logits_out",
+                            "sh_out",
+                            "sort_buf",
+                            "cnt",
+                        )
+                        mf.route_row(
+                            cf,
+                            row,
+                            m,
+                            rbf,
+                            nbf,
+                            gf.bn,
+                            a7.bias,
+                            a7.lat_out,
+                            a7.topk_ids,
+                            a7.topk_w,
+                            a7.logits_out,
+                            qout=(
+                                a7.sort_buf + fx.Int64(lay_s["offs"]["q"])
+                                if sort_q
+                                else None
+                            ),
+                            tscale=(
+                                a7.sort_buf + fx.Int64(lay_s["offs"]["ts"])
+                                if sort_q
+                                else None
+                            ),
+                            moe_out=a7.sh_out - fx.Int64(m * mf.LAT * 2),
+                            cnt=a7.cnt,
+                            cnt_word=w_rt,
+                        )
+                    else:
+                        a7 = ka("bias", "lat_out", "topk_ids", "topk_w", "logits_out")
+                        mf.route_row(
+                            cf,
+                            row,
+                            m,
+                            rbf,
+                            nbf,
+                            gf.bn,
+                            a7.bias,
+                            a7.lat_out,
+                            a7.topk_ids,
+                            a7.topk_w,
+                            a7.logits_out,
+                        )
+                if const_expr(sort):
+                    sl = (
+                        st.srt.peek()
+                    )  # outside the dynamic branch: the storage object is not an IR value
+                    if bid == sort_cta:
+                        a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
+                        mf.sort_rows(
+                            cf,
+                            tid,
+                            m,
+                            a7s.cnt,
+                            w_rt,
+                            w_lc,
+                            a7s.topk_ids,
+                            a7s.topk_w,
+                            a7s.sort_buf,
+                            lay_s,
+                            sr(a7s, "srtmk"),
+                            sl.masks.ptr,
+                            sl.bb.ptr,
+                            sl.sa.ptr,
+                            sl.sb.ptr,
+                        )
+                    if const_expr(sort_q):
+                        if (bid >= help0) & (bid < sort_cta):
+                            a7h = ka("sort_buf", "scratch")
+                            mf.place_codes(
+                                cf,
+                                tid,
+                                bid - help0,
+                                m,
+                                a7h.sort_buf,
+                                lay_s,
+                                sr(a7h, "srtmk"),
+                            )
+                stamp(timeline, tls, tid, 10)
+                for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
+                    a8 = ka("scratch")
+                    mf.situ_row(
                         cf,
                         row,
                         m,
                         rbf,
-                        nbf,
+                        tnf,
                         gf.bn,
-                        a7.bias,
-                        a7.lat_out,
-                        a7.topk_ids,
-                        a7.topk_w,
-                        a7.logits_out,
+                        sp(a8, "sgu"),
+                        sr(a8, "smark"),
+                        sp(a8, "hbuf"),
+                        sr(a8, "hmark"),
                     )
-            if const_expr(sort):
-                sl = (
-                    st.srt.peek()
-                )  # outside the dynamic branch: the storage object is not an IR value
-                if bid == sort_cta:
-                    a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
-                    mf.sort_rows(
-                        cf,
+                stamp(timeline, tls, tid, 11)
+                for task in range(bid, n_s, BLOCKS):
+                    a9 = ka("w_sd", "sh_out", "scratch")
+                    hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
+                    m0 = (task // tns) * gs.bm
+                    n0 = (task % tns) * gs.bn
+                    rows = fx.min(m0 + gs.bm, m) - m0
+                    if tid < rows:
+                        cf["poll"]([(hmark, m0 + tid, 1)])
+                    gpu.barrier()
+                    if task == bid:
+                        stamp(timeline, tls, tid, 18)
+                    mma_tile(
                         tid,
+                        hbuf,
+                        mf.SI,
                         m,
-                        a7s.cnt,
-                        w_rt,
-                        w_lc,
-                        a7s.topk_ids,
-                        a7s.topk_w,
-                        a7s.sort_buf,
-                        lay_s,
-                        sr(a7s, "srtmk"),
-                        sl.masks.ptr,
-                        sl.bb.ptr,
-                        sl.sa.ptr,
-                        sl.sb.ptr,
+                        m0,
+                        a9.w_sd,
+                        mf.SI,
+                        H,
+                        n0,
+                        0,
+                        mf.SI,
+                        gs.bm,
+                        gs.bn,
+                        gs.wm,
+                        gs.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        bf16_emit(a9.sh_out, H, n0, m, H),
+                        DEPTH,
+                        None,
+                        cl,
+                        CM_DEV,
                     )
-                if const_expr(sort_q):
-                    if (bid >= help0) & (bid < sort_cta):
-                        a7h = ka("sort_buf", "scratch")
-                        mf.place_codes(
-                            cf,
-                            tid,
-                            bid - help0,
-                            m,
-                            a7h.sort_buf,
-                            lay_s,
-                            sr(a7h, "srtmk"),
-                        )
-            stamp(timeline, tls, tid, 10)
-            for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
-                a8 = ka("scratch")
-                mf.situ_row(
-                    cf,
-                    row,
-                    m,
-                    rbf,
-                    tnf,
-                    gf.bn,
-                    sp(a8, "sgu"),
-                    sr(a8, "smark"),
-                    sp(a8, "hbuf"),
-                    sr(a8, "hmark"),
-                )
-            stamp(timeline, tls, tid, 11)
-            for task in range(bid, n_s, BLOCKS):
-                a9 = ka("w_sd", "sh_out", "scratch")
-                hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
-                m0 = (task // tns) * gs.bm
-                n0 = (task % tns) * gs.bn
-                rows = fx.min(m0 + gs.bm, m) - m0
-                if tid < rows:
-                    cf["poll"]([(hmark, m0 + tid, 1)])
-                gpu.barrier()
-                mma_tile(
-                    tid,
-                    hbuf,
-                    mf.SI,
-                    m,
-                    m0,
-                    a9.w_sd,
-                    mf.SI,
-                    H,
-                    n0,
-                    0,
-                    mf.SI,
-                    gs.bm,
-                    gs.bn,
-                    gs.wm,
-                    gs.wn,
-                    lds.xs.ptr,
-                    lds.ws.ptr,
-                    bf16_emit(a9.sh_out, H, n0, m, H),
-                    DEPTH,
-                    None,
-                    cl,
-                    CM_DEV,
-                )
-            stamp(timeline, tls, tid, 12)
+                stamp(timeline, tls, tid, 12)
             # ---- DSpark capture of the previous layer
             if const_expr(capture):
                 a = ka("cap_out", "cap_ld")

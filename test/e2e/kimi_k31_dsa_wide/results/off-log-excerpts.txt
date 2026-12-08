@@ -1,0 +1,103 @@
+== wide (coverage, launches, errors)
+[2026-12-08 13:42:15 TP0 PID439] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP3 PID442] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP4 PID443] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP2 PID441] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP7 PID446] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP1 PID440] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP5 PID444] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[2026-12-08 13:42:15 TP6 PID445] DSA indexer: gfx950 logits+histogram and one-launch top-k
+[k31 wide] 68 covered layers (1 .. 90: 68 KDA, 0 DSA; 68 launches a step), 6 tokens a request, buckets (12, 24, 48, 96, 192, 288), captures [], block-write [12, 24, 36, 48, 60, 72, 84], tails into a run's first launch [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 75, 79, 83, 87]
+[k31 wide] layers: torch allocated 0.01 GiB
+[k31 wide] weight copies: cw_a 2 MiB, cw_m 2 MiB, bias 1 MiB
+[k31 wide] bucket 12: peer 2.5 MB, scratch k 1.1/p 0.0/q 0.0 MB, arena 0.3 MB
+[k31 wide] bucket 24: peer 5.0 MB, scratch k 2.2/p 0.0/q 0.0 MB, arena 0.5 MB
+[k31 wide] bucket 48: peer 10.0 MB, scratch k 4.4/p 0.0/q 0.0 MB, arena 1.0 MB
+[k31 wide] bucket 96: peer 20.0 MB, scratch k 8.9/p 0.0/q 0.0 MB, arena 2.1 MB
+[k31 wide] bucket 192: peer 40.0 MB, scratch k 17.7/p 0.0/q 0.0 MB, arena 4.1 MB
+[k31 wide] bucket 288: peer 60.0 MB, scratch k 26.6/p 0.0/q 0.0 MB, arena 6.2 MB
+[k31 wide] warmup: 96 launches compiled and run in 886 s
+[2026-12-08 14:00:38 TP2 PID441] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[k31 wide] memory: wide layers device 0.00 / torch allocated 0.01 / reserved 0.00 GiB; warmup device 0.45 / torch allocated 0.12 / reserved 0.03 GiB; after empty_cache device 0.45 / torch allocated 0.13 / reserved 0.03 GiB
+[2026-12-08 14:00:38 TP1 PID440] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:38 TP7 PID446] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:38 TP6 PID445] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:38 TP3 PID442] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:38 TP0 PID439] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:38 TP4 PID443] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:38 TP5 PID444] monokernel kimi_k31_hip on gfx950: widths [6, 12, 18, 24] built in 1005.5 s, 139.9 MiB; wait deadline 60 s (a failed wait stops every rank with a GPU fault at address 0x0); weight copies: 
+[2026-12-08 14:00:43 TP2 PID441] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.3s
+[2026-12-08 14:00:43 TP7 PID446] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.4s
+[2026-12-08 14:00:43 TP1 PID440] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.5s
+[2026-12-08 14:00:43 TP5 PID444] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.5s
+[2026-12-08 14:00:43 TP0 PID439] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.6s
+[2026-12-08 14:00:44 TP6 PID445] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.7s
+[2026-12-08 14:00:44 TP3 PID442] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.7s
+[2026-12-08 14:00:44 TP4 PID443] bf16 GEMM warmup: 17 weight shapes x 53 M values (max 16384) in 5.8s
+  0%|          | 0/4 [00:00<?, ?it/s]Capturing batches (bs=4 avail_mem=36.85 GB):   0%|          | 0/4 [00:00<?, ?it/s][k31 wide] first wide step: rows 24, L 6
+[k31 wide] launch top-k on (layer 1)
+[k31 wide] launch sort aux16 on (layer 1)
+[k31 wide] launch top-k on (layer 2)
+[k31 wide] launch sort aux16 on (layer 2)
+[k31 wide] launch top-k on (layer 4)
+[k31 wide] launch sort aux16 on (layer 4)
+[k31 wide] launch top-k on (layer 5)
+[k31 wide] launch sort aux16 on (layer 5)
+[k31 wide] launch top-k on (layer 6)
+[k31 wide] launch sort aux16 on (layer 6)
+[k31 wide] launch top-k on (layer 8)
+[k31 wide] launch sort aux16 on (layer 8)
+[k31 wide] launch top-k on (layer 9)
+[k31 wide] launch sort aux16 on (layer 9)
+[k31 wide] launch top-k on (layer 10)
+[k31 wide] launch sort aux16 on (layer 10)
+[k31 wide] launch top-k on (layer 12)
+[k31 wide] launch sort aux16 on (layer 12)
+[k31 wide] launch top-k on (layer 13)
+[k31 wide] launch sort aux16 on (layer 13)
+[k31 wide] launch top-k on (layer 14)
+[k31 wide] launch sort aux16 on (layer 14)
+[k31 wide] launch top-k on (layer 16)
+[k31 wide] launch sort aux16 on (layer 16)
+[k31 wide] launch top-k on (layer 17)
+[k31 wide] launch sort aux16 on (layer 17)
+[k31 wide] launch top-k on (layer 18)
+[k31 wide] launch sort aux16 on (layer 18)
+[k31 wide] launch top-k on (layer 20)
+[k31 wide] launch sort aux16 on (layer 20)
+[k31 wide] launch top-k on (layer 21)
+[k31 wide] launch sort aux16 on (layer 21)
+[k31 wide] launch top-k on (layer 22)
+[k31 wide] launch sort aux16 on (layer 22)
+[k31 wide] launch top-k on (layer 24)
+[k31 wide] launch sort aux16 on (layer 24)
+[k31 wide] launch top-k on (layer 25)
+[k31 wide] launch sort aux16 on (layer 25)
+[k31 wide] launch top-k on (layer 26)
+[k31 wide] launch sort aux16 on (layer 26)
+[k31 wide] launch top-k on (layer 28)
+[k31 wide] launch sort aux16 on (layer 28)
+[k31 wide] launch top-k on (layer 29)
+[k31 wide] launch sort aux16 on (layer 29)
+== errors
+[2026-12-08 13:41:32] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP5 PID444] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP6 PID445] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP0 PID439] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP2 PID441] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP7 PID446] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP1 PID440] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:58 TP3 PID442] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 13:41:59 TP4 PID443] Ignore import error when loading sglang.srt.multimodal.processors.inkling: No module named 'numba'
+[2026-12-08 14:03:37 TP4 PID443] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP7 PID446] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP6 PID445] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP3 PID442] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP0 PID439] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP2 PID441] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP1 PID440] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+[2026-12-08 14:03:37 TP5 PID444] DFLASH sampling pre-warm: borrowing=False bs=4 peak=34099712 B headroom=49828352 B
+  Downloaded thiserror-impl v1.0.69
+  Downloaded thiserror v1.0.69
+   Compiling thiserror v1.0.69
+   Compiling thiserror-impl v1.0.69

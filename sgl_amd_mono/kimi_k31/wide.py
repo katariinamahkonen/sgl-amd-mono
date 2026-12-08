@@ -39,18 +39,25 @@ SGLANG_READS = {
         # the routed experts the launch's top-k / sort feed (_routed, _experts)
         "_forward_routed",
         "_route_quant_fuse_eligible",
+        # KimiK3MoE's ROCm paths (the SGLang image's KimiK3MoEHip)
+        "_hip",
     ),
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     "srt/models/kimi_k3_amd/moe.py": (
+        "max_tokens",
         "_vector_aligned",
         "_forward_shared_casting_routed",
-        "_forward_routed_a8w4",
+        # read off KimiK3MoE._hip (_tail_front, _column_exit, backbone's leave)
+        "_defer_routed_cast_eligible",
+        "_fused_latent_tail_eligible",
+        "_column_tail_and_next_read",
+        "_column_split_tail",
+        # KimiK3MoE._hip's A8W4 routed path
+        "forward_routed_a8w4",
     ),
-    # the row cap of SGLang's column tail, which _column_exit must not exceed; and
     # _launch_topk_ok: when SGLang's top-k post-processing is a no-op
     "srt/environ.py": (
         "envs",
-        "SGLANG_ROCM_K3_COLUMN_TAIL_MAX_TOKENS",
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
     ),
@@ -323,9 +330,8 @@ def _routed(moe, lat, logits, ids, w, out, sortv=None):
     ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
     if not _launch_topk_ok(moe):
         return moe._forward_routed(lat, logits, lat, out)
-    if hasattr(moe, "_forward_routed_a8w4") and moe._forward_routed_a8w4(
-        lat, logits, lat, out
-    ):
+    hip = getattr(moe, "_hip", None)
+    if hip is not None and hip.forward_routed_a8w4(lat, logits, lat, out):
         return
     _experts(moe, lat, ids, w, out, sortv)
 
@@ -370,6 +376,9 @@ def _experts(moe, lat, ids, w, out, sortv):
 class _Layer:
     """A covered layer's weights as the launch reads them (views where SGLang's
     layout already fits; the front rows and the folded up projection are copies)."""
+
+    kinds = ("k",)  # its launches: the KDA layer launch
+    dsa = False
 
     def __init__(self, backbone, i, rank, tails):
         from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
@@ -429,6 +438,103 @@ class _Layer:
         }
 
 
+def _cfg_p(cfg):
+    """The P launch's configs. Its in-proj and o_proj tiles are 64 columns wide (stage 1's cuts, multiples of 64, are
+    tile boundaries; 2 x 4 waves, so each wave's tile is a multiple of 16: bm a multiple of 32). In-proj keeps its ks
+    (60 column tiles x row tiles x ks <= 240 tasks for every bucket); o_proj is stage 2's (ks 1), as the layer bench's."""
+    import dataclasses
+
+    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
+
+    inp = cfg.inp
+    bm = inp.bm if inp.bm % 32 == 0 else 32
+    return dataclasses.replace(
+        cfg,
+        inp=Gemm(bm, 64, 2, 4, inp.ks),
+        oproj=Gemm(bm, 64, 2, 4, 1),
+    )
+
+
+class _DsaLayer:
+    """A DSA layer's weights as its two launches read them: P (``dsa_pre``: the MoE tail of
+    the layer before when it starts no run, the seam, the stacked MLA projections, the q / kv
+    norms, q_b | wq_b) and Q (``post_only`` + ``vup``: the V up-projection from SGLang's
+    attention output, the output gate, o_proj, the MoE front and route). SGLang's attention
+    runs between them on ``_mono_pre`` (``Wide._dsa_attention``)."""
+
+    kinds = ("p", "q")
+    dsa = True
+
+    def __init__(self, backbone, i, rank, tails):
+        from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
+
+        bf = torch.bfloat16
+        layer = backbone.layers[i]
+        attn, moe = layer.self_attn, layer.mlp
+        idx = attn.indexer
+        self.i, self.layer, self.moe = i, layer, moe
+        self.t1 = (i - 1) in tails  # the previous layer's MoE tail runs in this launch
+        self.write = False
+        self.nvb = layer.prev_valid_blocks
+        self.w = dict(
+            # P: [qkv_a 2112 | g_proj 1536 | idx wk 128 | idx weights 32] rows (DP_N1)
+            w_ip=torch.cat(
+                [
+                    attn.fused_qkv_a_proj_with_mqa.weight,
+                    attn.g_proj.weight,
+                    idx.wk.weight,
+                    idx.weights_proj.weight,
+                ]
+            ).contiguous(),
+            # P's stage 2: [q_b 2304 | idx wq_b 4096] rows (DP_N2), over the normed q latent
+            w_s2=torch.cat([attn.q_b_proj.weight, idx.wq_b.weight]).contiguous(),
+            # q_a_layernorm | kv_a_layernorm (bf16 [2048])
+            qkn=torch.cat(
+                [attn.q_a_layernorm.weight, attn.kv_a_layernorm.weight]
+            ).contiguous(),
+            cw_a=(
+                layer.self_attention_res_norm.weight.float()
+                * layer.self_attention_res_proj.weight.view(H).float()
+            ).contiguous(),
+            w_in=layer.input_layernorm.weight,
+            # Q: the V up-projection rows (head * 128 + v, kv_lora), from w_vc [heads, kv_lora, v_head]
+            w_vc=attn.w_vc.transpose(1, 2).reshape(-1, 512).contiguous(),
+            wo=attn.o_proj.weight,
+            cw_m=(
+                layer.mlp_res_norm.weight.float()
+                * layer.mlp_res_proj.weight.view(H).float()
+            ).contiguous(),
+            w_ln=layer.post_attention_layernorm.weight,
+            bias=moe.gate.e_score_correction_bias.float().contiguous(),
+            w_sd=moe.shared_experts.down_proj.weight,
+        )
+        self.w["wf"], self.front_rows = _front_weight(moe, rank)
+        self.up_norm = False
+        if self.t1:
+            prev = backbone.layers[i - 1].mlp
+            assert prev.routed_expert_norm.variance_epsilon == 1e-5, (
+                "the latent up norm's eps"
+            )
+            up = prev.routed_expert_up_proj.weight[rank * SL : (rank + 1) * SL]
+            if up.is_contiguous():
+                self.w["w_up"], self.up_norm = up, True
+                self.w["bias"] = torch.cat(
+                    [self.w["bias"], prev.routed_expert_norm.weight.float()]
+                )
+            else:
+                self.w["w_up"] = pa.fold_up(
+                    prev.routed_expert_up_proj.weight, prev.routed_expert_norm.weight, rank
+                )
+        self.eps = layer.input_layernorm.variance_epsilon
+        self.qk_eps = float(attn.q_a_layernorm.variance_epsilon)  # q and kv latent norms (equal: _dsa_ok)
+        self.onorm_eps = 1e-5  # the launch's latent up norm eps (the layer bench's)
+        self.mamba_idx = None
+        mods = (layer, backbone.layers[i - 1]) if self.t1 else (layer,)
+        self.shared = {
+            t.untyped_storage().data_ptr() for mod in mods for t in mod.parameters()
+        }
+
+
 def _front_weight(moe, rank):
     """(wf, front_rows) for the layer launch's MoE front: SGLang's merged front weight
     (``_merge_front_weights``: router, latent down and shared gate_up as views of one
@@ -453,10 +559,61 @@ def _front_weight(moe, rank):
     return torch.cat([p.to(torch.bfloat16) for p in parts]).contiguous(), None
 
 
-def _is_covered(layer) -> bool:
+def _kind(layer):
+    """"kda" (a KDA layer with a latent MoE), "dsa" (a DSA layer the two-launch path takes:
+    ``SGLANG_AMD_MONO_K31_WIDE_DSA=1``), or None (SGLang's own path)."""
     from sglang.srt.models.kimi_k3 import KimiK3MoE
 
-    return hasattr(layer.self_attn, "qkv_conv1d") and isinstance(layer.mlp, KimiK3MoE)
+    if hasattr(layer.self_attn, "qkv_conv1d"):
+        return "kda" if isinstance(layer.mlp, KimiK3MoE) else None
+    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DSA", "1") == "1" and _dsa_ok(layer):
+        return "dsa"
+    return None
+
+
+def _is_covered(layer) -> bool:
+    return _kind(layer) is not None
+
+
+def _dsa_ok(layer) -> bool:
+    """A DSA layer the P / Q launches can take: its projections as bf16 (the stacked rows are
+    copies), the absorb weight as bf16, the norms at the eps the launch's RMSNorm uses, no DCP,
+    no block write, no carried top-k (its own indexer runs)."""
+    from sglang.srt.models.kimi_k3 import KimiK3MoE
+    from sglang.srt.runtime_context import get_parallel
+
+    attn, mlp = layer.self_attn, layer.mlp
+    idx = getattr(attn, "indexer", None)
+    if idx is None or not isinstance(mlp, KimiK3MoE):
+        return False
+    if get_parallel().attn_dcp_size > 1 or layer.is_block_write_layer:
+        return False
+    if getattr(attn, "skip_topk", False) or getattr(attn, "next_skip_topk", False):
+        return False
+    want = (
+        (getattr(attn, "fused_qkv_a_proj_with_mqa", None), (2112, H)),
+        (getattr(attn, "g_proj", None), (1536, H)),
+        (getattr(idx, "wk", None), (128, H)),
+        (getattr(idx, "weights_proj", None), (32, H)),
+        (getattr(attn, "q_b_proj", None), (2304, 1536)),
+        (getattr(idx, "wq_b", None), (4096, 1536)),
+        (attn, (12, 512, 128)),  # w_vc: [heads, kv_lora, v_head] per rank
+        (getattr(attn, "o_proj", None), (H, 1536)),
+    )
+    for mod, shp in want:
+        # w_vc is stored as w_vc.contiguous().transpose(1, 2): a view, and the launch reads its transpose's rows
+        is_w_vc = mod is attn
+        t = getattr(attn, "w_vc", None) if is_w_vc else getattr(mod, "weight", None)
+        if not (
+            isinstance(t, torch.Tensor)
+            and t.dtype == torch.bfloat16
+            and tuple(t.shape) == shp
+            and (is_w_vc or t.is_contiguous())
+        ):
+            return False
+    # the launch's RMSNorm takes one eps for the q and the kv latent (SGLang's config.rms_norm_eps: 1e-5 on K3.1)
+    eps = [getattr(getattr(attn, n, None), "variance_epsilon", None) for n in ("q_a_layernorm", "kv_a_layernorm")]
+    return eps[0] is not None and eps[0] == eps[1]
 
 
 def _tail_fusable(layer) -> bool:
@@ -483,9 +640,8 @@ class Wide:
         lm = getattr(model, "language_model", model)
         self.bb = bb = lm.model
         self.rank, self.group, self.device = rank, group, device
-        idx = [
-            i for i in range(bb.start_layer, bb.end_layer) if _is_covered(bb.layers[i])
-        ]
+        kinds = {i: _kind(bb.layers[i]) for i in range(bb.start_layer, bb.end_layer)}
+        idx = [i for i in range(bb.start_layer, bb.end_layer) if kinds[i]]
         cov = set(idx)
         # standard layers whose MoE tail runs in the next run's first launch (t1 on):
         # SGLang runs them up to the routed / shared partials only
@@ -497,9 +653,17 @@ class Wide:
             and _tail_fusable(bb.layers[i - 1])
         }
         a0 = torch.cuda.memory_allocated()
-        self.layers = {i: _Layer(bb, i, rank, cov | self.entry) for i in idx}
+        self.layers = {
+            i: (_DsaLayer if kinds[i] == "dsa" else _Layer)(bb, i, rank, cov | self.entry)
+            for i in idx
+        }
         a1 = torch.cuda.memory_allocated()
-        self.slots = {i: n for n, i in enumerate(idx)}  # a launch's slot in the step
+        # a layer's launches in the step: a KDA layer one, a DSA layer its P then its Q
+        self.slots, n = {}, 0
+        for i in idx:
+            self.slots[i] = n
+            n += len(self.layers[i].kinds)
+        self.nlaunch = n
         caps = set(bb.dspark_layers_to_capture or ())
         self.peers, self.bufs, self.half = {}, {}, {}
         self.buckets = buckets(L)
@@ -516,14 +680,17 @@ class Wide:
         self.cols = slice(rank * SL, (rank + 1) * SL)
         self.kda_ready = False
         _say(
-            f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {L} tokens a request, buckets {self.buckets}, "
+            f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}: "
+            f"{sum(k == 'kda' for k in kinds.values())} KDA, "
+            f"{sum(k == 'dsa' for k in kinds.values())} DSA; "
+            f"{self.nlaunch} launches a step), {L} tokens a request, buckets {self.buckets}, "
             f"captures {sorted(caps)}, "
             f"block-write {[i for i in idx if self.layers[i].write]}, tails into a run's first launch "
             f"{sorted(self.entry)}"
         )
         own, seen = {}, set()
         for ly in self.layers.values():
-            for k, t in (*ly.w.items(), *ly.kda_w.items()):
+            for k, t in (*ly.w.items(), *getattr(ly, "kda_w", {}).items()):
                 st = t.untyped_storage()
                 if st.data_ptr() in ly.shared or st.data_ptr() in seen:
                     continue
@@ -567,18 +734,17 @@ class Wide:
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
         cfg = self._cfg(b)
-        half, scratch = 0, 0
+        # each build kind (K, P, Q) has its own scratch and counters: one shared scratch corrupts
+        # Q's front accumulators (the layer bench's --shared-scratch)
+        half, scr_n = 0, {"k": 0, "p": 0, "q": 0}
         for pk in self.layers.values():
             v = self._variant(pk, b, L, captures)
-            for cap in (
-                False,
-                True,
-            ):  # sized for a capture launch too: the captured layers come later
-                pl = lay.plan(b, cfg, L, v["nvb_a"], v["nvb_m"], NF, cap)[0]
-                half, scratch = (
-                    max(half, pl.peer_offsets[1]),
-                    max(scratch, pl.scratch_bytes()),
-                )
+            for kind in pk.kinds:
+                # sized for a capture launch too: the captured layers come later (not for Q: no capture)
+                for cap in (False,) if kind == "q" else (False, True):
+                    pl = self._plan_for(kind, b, cfg, v, cap)
+                    half = max(half, pl.peer_offsets[1])
+                    scr_n[kind] = max(scr_n[kind], pl.scratch_bytes())
         from sgl_amd_mono.common import guard
 
         self.half[b] = (
@@ -597,11 +763,21 @@ class Wide:
         # the routed latent and shared partials of a ping share one buffer: the column exit
         # reduces the pair in one collective, as SGLang's fused front does
         flat = [z(b * (LAT + H)), z(b * (LAT + H))]
-        # the launch's hand-off mailboxes uncached (as the K3 launches): a consumer reads a line at its home memory,
-        # not through the producer XCD's L2. A one-rank peer buffer, never freed while the process lives.
-        scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
-        scr = scr_pb.bytes
-        scr.zero_()
+        # the launches' hand-off mailboxes uncached (as the K3 launches): a consumer reads a line at its home memory,
+        # not through the producer XCD's L2. One-rank peer buffers, never freed while the process lives.
+        scr_pbs = {k: PeerBuffer(max(n, 256), self.group, self.rank, 1, dev) for k, n in scr_n.items()}
+        for pb in scr_pbs.values():
+            pb.bytes.zero_()
+        # the DSA arena: P's outputs as SGLang's ``_mono_pre`` reads them (regions of one buffer)
+        arena_offs, arena_n = lay.arena_layout(b)
+        arena = torch.zeros(arena_n, dtype=torch.uint8, device=dev)
+        arena_v = {
+            name: arena[arena_offs[name] : arena_offs[name] + b * w * 2]
+            .view(bf)
+            .view(b, w)
+            for name, w in lay.ARENA_COLS
+        }
+        cfg_p = _cfg_p(cfg)
         bufs = dict(
             cfg=cfg,
             mid=z(b, SL),
@@ -619,9 +795,18 @@ class Wide:
             ip_buf=z(b, k1.NPROJ),
             acc_u=z(b, SL),
             acc_o=z(b * H),
-            cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
-            scratch=scr,
-            scratch_pb=scr_pb,
+            cnt={
+                "k": torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
+                "p": torch.zeros(lay.counters(b, cfg_p, NF), dtype=torch.int32, device=dev),
+                "q": torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
+            },
+            scratch={k: pb.bytes for k, pb in scr_pbs.items()},
+            scratch_pb=scr_pbs,
+            arena=arena,
+            arena_v=arena_v,
+            arena_offs=arena_offs,
+            attn=z(b, k1.NH * 512),  # Q's input: SGLang's V-up-less attention output, [rows, 12 * 512]
+            zx=z(b, H),  # the hidden states SGLang's attention is handed (its input is the arena's)
             st_idx=torch.full((b // L, L), -1, dtype=torch.int32, device=dev),
             num_acc=torch.ones(b // L, dtype=torch.int32, device=dev),
             win_row=torch.full((b // L,), -1, dtype=torch.int32, device=dev),
@@ -640,7 +825,11 @@ class Wide:
             bufs["sort"] = torch.zeros(256, dtype=torch.uint8, device=dev)
             bufs["sortv"] = None
         self.bufs[b] = bufs
-        _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
+        _say(
+            f"bucket {b}: peer {need / 1e6:.1f} MB, scratch "
+            + "/".join(f"{k} {n / 1e6:.1f}" for k, n in scr_n.items())
+            + f" MB, arena {arena_n / 1e6:.1f} MB"
+        )
         return bufs
 
     def _launch_args(self, pk, b, bufs, tab, ping, slot, prefix=None):
@@ -679,8 +868,8 @@ class Wide:
             bufs["cap"].data_ptr(),
             H,
             bufs["logits"].data_ptr(),
-            bufs["cnt"].data_ptr(),
-            bufs["scratch"].data_ptr(),
+            bufs["cnt"]["k"].data_ptr(),
+            bufs["scratch"]["k"].data_ptr(),
             self.peers[b].addresses.data_ptr(),
             self.rank,
             self.epoch.data_ptr(),
@@ -689,29 +878,198 @@ class Wide:
             bufs["sort"].data_ptr(),
         )
 
-    def _build_launch(self, pk, b, L, v, cfg):
+    def _plan_for(self, kind, b, cfg, v, cap):
+        """The plan of a build kind (k: KDA, p: DSA's pre half, q: DSA's post half) of bucket b."""
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
+        if kind == "k":
+            return lay.plan(b, cfg, self.L, v["nvb_a"], v["nvb_m"], NF, cap)[0]
+        if kind == "p":
+            return lay.plan(
+                b, _cfg_p(cfg), self.L, v["nvb_a"], v["nvb_m"], NF, cap, False, False, True, lay.DP_N1
+            )[0]
+        return lay.plan(
+            b, cfg, self.L, v["nvb_a"], v["nvb_m"], NF, False, False, True, False, None, True, ""
+        )[0]
+
+    def _args_p(self, pk, b, bufs, ping, slot, pre, capture):
+        """P's arguments (the layer bench's ``one_p``): the MoE tail of the previous layer from
+        ``ping``'s partials, the seam, the projections into the arena (its base is ``sh_out``)."""
+        w, zt = pk.w, bufs["mid"]
+        prev, cur = ping, 1 - ping
+        col0 = 2 * self.cols.start
+        cap = bufs["cap"] if capture else bufs["lat"]
+        return (
+            bufs["lat_p"][prev].data_ptr(),
+            bufs["sh"][prev].data_ptr(),
+            w.get("w_up", zt).data_ptr(),
+            pre.data_ptr() + col0,
+            bufs["mid"].data_ptr(),
+            bufs["pout"][cur].data_ptr() + col0,
+            bufs["bank"].data_ptr(),
+            w["cw_a"].data_ptr(),
+            w["w_in"].data_ptr(),
+            w["w_ip"].data_ptr(),
+            bufs["ip_buf"].data_ptr(),
+            bufs["acc_u"].data_ptr(),
+            zt.data_ptr(),  # kda_tab: unused
+            bufs["core"].data_ptr(),
+            w["w_s2"].data_ptr(),
+            w["cw_m"].data_ptr(),
+            w["qkn"].data_ptr(),
+            w["wf"].data_ptr(),
+            bufs["acc_o"].data_ptr(),
+            w["bias"].data_ptr(),
+            bufs["lat"].data_ptr(),
+            bufs["ids"].data_ptr(),
+            bufs["w"].data_ptr(),
+            w["w_sd"].data_ptr(),
+            bufs["arena"].data_ptr(),
+            cap.data_ptr(),
+            H if capture else 0,
+            bufs["logits"].data_ptr(),
+            bufs["cnt"]["p"].data_ptr(),
+            bufs["scratch"]["p"].data_ptr(),
+            self.peers[b].addresses.data_ptr(),
+            self.rank,
+            self.epoch.data_ptr(),
+            slot,
+            pre.shape[0] * H * 2 - col0,
+            bufs["sort"].data_ptr(),
+        )
+
+    def _args_q(self, pk, b, bufs, ping, slot, pre, rows):
+        """Q's arguments (the layer bench's ``one_q``): the V up-projection of SGLang's attention
+        output (``attn``, ``rows`` valid), the output gate (the arena's ``gate``), o_proj .. the
+        MoE front, route and the shared down; ``pre`` is only a pointer (no tail, no prefix read)."""
+        w, zt = pk.w, bufs["mid"]
+        cur = 1 - ping
+        col0 = 2 * self.cols.start
+        gate = bufs["arena"].data_ptr() + bufs["arena_offs"]["gate"]
+        return (
+            bufs["attn"].data_ptr(),
+            gate,
+            zt.data_ptr(),
+            pre.data_ptr() + col0,
+            bufs["mid"].data_ptr(),
+            bufs["pout"][cur].data_ptr() + col0,
+            bufs["bank"].data_ptr(),
+            w["cw_a"].data_ptr(),
+            w["w_in"].data_ptr(),
+            w["w_vc"].data_ptr(),
+            bufs["ip_buf"].data_ptr(),
+            bufs["acc_u"].data_ptr(),
+            zt.data_ptr(),  # kda_tab: unused
+            bufs["core"].data_ptr(),
+            w["wo"].data_ptr(),
+            w["cw_m"].data_ptr(),
+            w["w_ln"].data_ptr(),
+            w["wf"].data_ptr(),
+            bufs["acc_o"].data_ptr(),
+            w["bias"].data_ptr(),
+            bufs["lat"].data_ptr(),
+            bufs["ids"].data_ptr(),
+            bufs["w"].data_ptr(),
+            w["w_sd"].data_ptr(),
+            bufs["sh"][cur].data_ptr(),
+            bufs["cap"].data_ptr(),
+            rows,
+            bufs["logits"].data_ptr(),
+            bufs["cnt"]["q"].data_ptr(),
+            bufs["scratch"]["q"].data_ptr(),
+            self.peers[b].addresses.data_ptr(),
+            self.rank,
+            self.epoch.data_ptr(),
+            slot,
+            pre.shape[0] * H * 2 - col0,
+            bufs["sort"].data_ptr(),
+        )
+
+    def _build_launch(self, pk, b, L, v, cfg, kind="k"):
+        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+
+        common = dict(
+            nvb_a=v["nvb_a"],
+            nvb_m=v["nvb_m"],
+            write_a=v["write_a"],
+            nbk=8,
+            launches=self.nlaunch,
+            eps=pk.eps,
+            eps_n=pk.onorm_eps,
+            half_bytes=self.half[b],
+        )
+        if kind == "k":
+            return lay.kda_layer(
+                b,
+                cfg,
+                L,
+                NF,
+                capture=v["capture"],
+                t1=v["t1"],
+                restart=v["restart"],
+                front_rows=pk.front_rows,
+                up_norm=pk.up_norm,
+                sort=_launch_sort(b),
+                **common,
+            )[0]
+        if kind == "p":
+            return lay.kda_layer(
+                b,
+                _cfg_p(cfg),
+                L,
+                NF,
+                capture=v["capture"],
+                t1=v["t1"],
+                restart=False,
+                up_norm=pk.up_norm,
+                dsa_pre=True,
+                nin_rows=lay.DP_N1,
+                qk_eps=pk.qk_eps,
+                **common,
+            )[0]
+        # Q: no tail, no capture (vup asserts it); the post half sorts as KDA's does
         return lay.kda_layer(
             b,
             cfg,
             L,
             NF,
-            nvb_a=v["nvb_a"],
-            nvb_m=v["nvb_m"],
-            write_a=v["write_a"],
-            nbk=8,
-            launches=len(self.layers),
-            eps=pk.eps,
-            eps_n=pk.onorm_eps,
-            capture=v["capture"],
-            t1=v["t1"],
-            restart=v["restart"],
-            half_bytes=self.half[b],
+            capture=False,
+            t1=False,
+            restart=False,
             front_rows=pk.front_rows,
-            up_norm=pk.up_norm,
             sort=_launch_sort(b),
+            post_only=True,
+            vup=True,
+            vcfg="",
+            **common,
         )[0]
+
+    def _dsa_attention(self, pk, built, fb, zero_allocator, bufs, rows):
+        """SGLang's attention of a DSA layer between its P and Q: the arena's outputs as
+        ``_mono_pre`` (attention and indexer), up to the sparse MLA output in latent space
+        (``forward_pre_vup``). The dicts are cleared whatever happens."""
+        attn = pk.layer.self_attn
+        idx = attn.indexer
+        ar = bufs["arena_v"]
+        attn.__dict__["_mono_pre"] = dict(
+            q=ar["q"][:rows],
+            latent=ar["lat"][:rows],
+            k_nope=ar["knope"][:rows],
+            q_lora=ar["qlora"][:rows],
+        )
+        idx.__dict__["_mono_pre"] = dict(
+            q=ar["idxq"][:rows], k=ar["idxk"][:rows], w=ar["idxw"][:rows]
+        )
+        try:
+            return attn.forward_pre_vup(
+                hidden_states=bufs["zx"][:rows],
+                positions=built._positions,
+                forward_batch=fb,
+                zero_allocator=zero_allocator,
+            )
+        finally:
+            attn.__dict__.pop("_mono_pre", None)
+            idx.__dict__.pop("_mono_pre", None)
 
     def warmup(self, buckets=None):
         """Compile every non-capture variant of every bucket by launching it once on
@@ -749,25 +1107,32 @@ class Wide:
             seen = set()
             for pk in self.layers.values():
                 v = self._variant(pk, b, L, set())
-                key = tuple(sorted(v.items()))
-                if key in seen:
-                    continue
-                seen.add(key)
-                tab = pa.kda_table(
-                    dev,
-                    **pk.kda_w,
-                    **dummy,
-                    st_idx=st_idx,
-                    num_acc=num_acc,
-                    win_row=win_row,
-                    core_out=bufs["core"],
-                )
-                self.epoch[0] += 1
-                self._build_launch(pk, b, L, v, bufs["cfg"])(
-                    *self._launch_args(pk, b, bufs, tab, 0, self.slots[pk.i]),
-                    stream=torch.cuda.current_stream(),
-                )
-                n += 1
+                for kind in pk.kinds:
+                    key = (kind, *sorted(v.items()))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    slot = self.slots[pk.i]
+                    if kind == "k":
+                        tab = pa.kda_table(
+                            dev,
+                            **pk.kda_w,
+                            **dummy,
+                            st_idx=st_idx,
+                            num_acc=num_acc,
+                            win_row=win_row,
+                            core_out=bufs["core"],
+                        )
+                        args = self._launch_args(pk, b, bufs, tab, 0, slot)
+                    elif kind == "p":
+                        args = self._args_p(pk, b, bufs, 0, slot, bufs["pout"][0], False)
+                    else:
+                        args = self._args_q(pk, b, bufs, 0, slot + 1, bufs["pout"][0], b)
+                    self.epoch[0] += 1
+                    self._build_launch(pk, b, L, v, bufs["cfg"], kind)(
+                        *args, stream=torch.cuda.current_stream()
+                    )
+                    n += 1
             torch.cuda.synchronize()
         _say(f"warmup: {n} launches compiled and run in {time.time() - t0:.0f} s")
 
@@ -789,9 +1154,10 @@ class Wide:
         if not self.kda_ready:
             self.kda_ready = True
             for pk in self.layers.values():
-                pk.mamba_idx = backend.state_layer(
-                    pk.layer.self_attn.attn.layer_id
-                ).view_layer_id
+                if not pk.dsa:  # a DSA layer has no conv / recurrent state
+                    pk.mamba_idx = backend.state_layer(
+                        pk.layer.self_attn.attn.layer_id
+                    ).view_layer_id
         slots = meta.mamba_cache_indices[:R]
         vrows = select_verify_intermediate_state_indices(
             backend.verify_intermediate_state_indices,
@@ -863,13 +1229,13 @@ class Wide:
 
         moe = layer.mlp
         # as SGLang's fused front: the routed input's bf16 cast rides the shared SiTU launch
-        defer = moe._defer_routed_cast_eligible
+        defer = moe._hip._defer_routed_cast_eligible
         gate_up, logits, routed = moe._fused_front(x, cast_routed=not defer)
         if defer and not _vector_aligned(routed):
             defer, routed = False, routed.to(x.dtype)
         sh = bufs["sh"][ping][:rows]
         if defer:
-            routed = moe._forward_shared_casting_routed(gate_up, sh, routed)
+            routed = moe._hip._forward_shared_casting_routed(gate_up, sh, routed)
         else:
             moe._forward_shared(gate_up, sh)
         moe._forward_routed(x, logits, routed, bufs["lat_p"][ping][:rows])
@@ -885,12 +1251,13 @@ class Wide:
         from sglang.srt.environ import envs
         from sglang.srt.layers.attn_residual_hip import gather_covers
 
-        read = moe.next_attn_read
+        # SGLang's KimiK3MoE keeps the tail and the next-read state on its _hip (sgl-project/sglang#51369)
+        read = moe._hip.next_attn_read
         if (
             read is None
             # _column_tail_and_next_read's own cap: past it, it would decline after the all-reduce
-            or rows > envs.SGLANG_ROCM_K3_COLUMN_TAIL_MAX_TOKENS.get()
-            or not moe._fused_latent_tail_eligible
+            or rows > read.max_tokens
+            or not moe._hip._fused_latent_tail_eligible
         ):
             return None
         prefix = bufs["pout"][ping][:rows]  # this rank's columns written, the others 0
@@ -900,7 +1267,7 @@ class Wide:
         ):
             return None
         red = tensor_model_parallel_all_reduce(bufs["flat"][ping])
-        stream = moe._column_tail_and_next_read(
+        stream = moe._hip._column_tail_and_next_read(
             red[: b * LAT].view(b, LAT)[:rows], red[b * LAT :].view(b, H)[:rows], prefix
         )
         assert stream is not None
@@ -1001,17 +1368,48 @@ class Wide:
                     res.num_valid_blocks,
                     pk.nvb,
                 )
-                tab = self._kda_table(pk, ks, b, bufs)
                 cur = 1 - ping
                 pre = entry_prefix if n == 0 else None
-                self._build_launch(pk, b, L, v, cfg)(
-                    *self._launch_args(pk, b, bufs, tab, ping, self.slots[li], pre),
-                    stream=torch.cuda.current_stream(),
-                )
-                if n == 0:
-                    entry_prefix = None
-                if v["capture"]:
-                    aux.append(bufs["cap"][:rows].clone())
+                if pk.dsa:
+                    # P, then SGLang's attention (its output is Q's input), then Q: the layer's
+                    # two launches at consecutive slots of the step
+                    slot = self.slots[li]
+                    self._build_launch(pk, b, L, v, cfg, "p")(
+                        *self._args_p(
+                            pk,
+                            b,
+                            bufs,
+                            ping,
+                            slot,
+                            pre if pre is not None else bufs["pout"][ping],
+                            v["capture"],
+                        ),
+                        stream=torch.cuda.current_stream(),
+                    )
+                    if n == 0:
+                        entry_prefix = None
+                    if v["capture"]:
+                        aux.append(bufs["cap"][:rows].clone())
+                    attn_out = self._dsa_attention(
+                        pk, built, fb, zero_allocator, bufs, rows
+                    )
+                    bufs["attn"][:rows].copy_(attn_out.reshape(rows, -1))
+                    self._build_launch(pk, b, L, v, cfg, "q")(
+                        *self._args_q(
+                            pk, b, bufs, ping, slot + 1, bufs["pout"][ping], rows
+                        ),
+                        stream=torch.cuda.current_stream(),
+                    )
+                else:
+                    tab = self._kda_table(pk, ks, b, bufs)
+                    self._build_launch(pk, b, L, v, cfg)(
+                        *self._launch_args(pk, b, bufs, tab, ping, self.slots[li], pre),
+                        stream=torch.cuda.current_stream(),
+                    )
+                    if n == 0:
+                        entry_prefix = None
+                    if v["capture"]:
+                        aux.append(bufs["cap"][:rows].clone())
                 if pk.write:
                     res.write(
                         tensor_model_parallel_all_gather(
@@ -1038,7 +1436,7 @@ class Wide:
                 # this rank's prefix columns ride in its columns of the shared partial, so
                 # the tail's all-reduce carries them (in place: no launch reads sh after)
                 sh[:, cols] += bufs["pout"][ping][:rows, cols]
-                stream = last.moe._column_split_tail(
+                stream = last.moe._hip._column_split_tail(
                     bufs["lat_p"][ping][:rows], sh, None, cols=cols
                 )
             hidden = set_written(stream, fb)

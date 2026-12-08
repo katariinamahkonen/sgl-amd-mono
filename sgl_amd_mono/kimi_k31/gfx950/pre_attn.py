@@ -265,6 +265,118 @@ def _finish_proj(c, out, m, nin, r0, rb, n0, bn, ks, proj):
                 )
 
 
+# stage 1 columns of a DSA layer's pre half (``layer.DP_N1`` rows) and where SGLang reads them from: [0, 1536) the raw q
+# latent and [1536, 2048) the raw kv latent go to the q / kv RMSNorm; [1536, 2112) is also the arena's ``latent`` (kv 512 |
+# k_pe 64), [2112, 3648) its ``gate``, [3648, 3776) the indexer's ``k`` and [3776, 3808) its weights
+S1_LAT, S1_GATE, S1_IDXK, S1_IDXW = 1536, 2112, 3648, 3776
+S1_LD = (576, 1536, 128, 32)  # the four arena regions' row widths
+
+
+@flyc.jit
+def _finish_proj_arena(c, out, arena, o_lat, o_gate, o_idxk, o_idxw, m, nin, r0, rb, n0, bn, ks, proj):
+    """``_finish_proj``, and the merged bf16 words of columns >= 1536 also go to the arena's region of the tile
+    (``latent`` / ``gate`` / ``idx_k`` / ``idx_w``, byte offsets o_*, row-major [m, width]) before the tile is zeroed:
+    stage 1 of a DSA layer's pre half, whose projections SGLang reads. Every cut is a multiple of 64 and the tile is
+    at most 64 wide, so a tile has one destination (chosen from ``n0``)."""
+    tid = c["tid"]
+    q2 = bn // 2
+    in1, in2, in3, in4 = n0 >= S1_LAT, n0 >= S1_GATE, n0 >= S1_IDXK, n0 >= S1_IDXW
+    base = in4.select(
+        fx.Int64(o_idxw),
+        in3.select(fx.Int64(o_idxk), in2.select(fx.Int64(o_gate), fx.Int64(o_lat))),
+    )
+    ld = in4.select(
+        fx.Int32(S1_LD[3]),
+        in3.select(fx.Int32(S1_LD[2]), in2.select(fx.Int32(S1_LD[1]), fx.Int32(S1_LD[0]))),
+    )
+    c0 = in4.select(
+        fx.Int32(S1_IDXW),
+        in3.select(fx.Int32(S1_IDXK), in2.select(fx.Int32(S1_GATE), fx.Int32(S1_LAT))),
+    )
+    dup = rsrc(arena + base)
+    for it in range(tid, rb * q2, THREADS):
+        row = r0 + it // q2
+        col = n0 + 2 * (it % q2)
+        if (row < m) & (col < nin):
+            w = ld_i32(out, (row * nin + col) // 2, CM_DEV)
+            lo, hi = bf2_f32(w)
+            c["put_words"](
+                proj, row * k1.NPROJ + col, [lo.bitcast(fx.Int32), hi.bitcast(fx.Int32)]
+            )
+            if in1:
+                bo.buffer_store(w, dup, (row * ld + col - c0) // 2, cache_modifier=CM_DEV)
+            if const_expr(ks > 1):
+                bo.buffer_store(
+                    fx.Int32(0),
+                    rsrc(out),
+                    (row * nin + col) // 2,
+                    cache_modifier=CM_DEV,
+                )
+
+
+QLORA, KVLORA = 1536, 512  # q_lora_rank, kv_lora_rank: stage 1's first 2048 columns are the q | kv latent
+
+
+@flyc.jit
+def _qkv_norm_row(c, row, m, nw, qlora_out, knope_out, qrdy, red, eps):
+    """A DSA layer's q / kv latent row (stage 1's tagged f32 words, columns 0 .. 2047 of ``proj``) -> RMSNorm with the
+    q (1536) / kv (512) weights ``nw`` (bf16 [2048]; aiter's (x rstd) w) -> bf16 q_lora [m, 1536] and k_nope [m, 512]
+    (device-scope stores); then mark the row. One thread holds 4 columns: waves 0 .. 5 the q latent, 6 .. 7 the kv."""
+    tid = c["tid"]
+    lane = tid % 64
+    wave = tid // 64
+    base = row * k1.NPROJ + 4 * tid
+    ga, gb = c["poll"]([(c["proj"], base, 2), (c["proj"], base + 2, 2)])  # a poll spec is at most 2 words
+    x = [w.bitcast(fx.Float32) for w in (ga[0], ga[1], gb[0], gb[1])]
+    ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]
+    wsum = wave_sum(ss)
+    if lane == 0:
+        fx.ptr_store(wsum, red + wave)
+    gpu.barrier()
+    nq = QLORA // 256  # waves holding q columns
+    tq = fx.ptr_load(red + 0)
+    for w_ in range_constexpr(1, nq):
+        tq = tq + fx.ptr_load(red + w_)
+    tk = fx.ptr_load(red + nq)
+    for w_ in range_constexpr(nq + 1, 8):
+        tk = tk + fx.ptr_load(red + w_)
+    gpu.barrier()
+    is_q = wave < nq
+    tot = is_q.select(tq, tk)
+    inv_n = is_q.select(fx.Float32(1.0 / QLORA), fx.Float32(1.0 / KVLORA))
+    rstd = hw_rsq(tot * inv_n + eps)
+    wv = fx.Vector(bo.buffer_load(rsrc(nw), 2 * tid, vec_width=2, dtype=T.i32))
+    w01 = bf2_f32(wv[0])
+    w23 = bf2_f32(wv[1])
+    wt = [w01[0], w01[1], w23[0], w23[1]]
+    y = [(x[q] * rstd) * wt[q] for q in range(4)]
+    words = fx.Vector.from_elements(
+        [
+            bf16_pair(y[0], y[1]).bitcast(fx.Int32),
+            bf16_pair(y[2], y[3]).bitcast(fx.Int32),
+        ],
+        fx.Int32,
+    )
+    if wave < nq:
+        bo.buffer_store(
+            words,
+            rsrc(qlora_out),
+            (row * QLORA + 4 * tid) // 2,
+            cache_modifier=CM_DEV,
+        )
+    if wave >= nq:
+        bo.buffer_store(
+            words,
+            rsrc(knope_out),
+            (row * KVLORA + 4 * tid - QLORA) // 2,
+            cache_modifier=CM_DEV,
+        )
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if tid == 0:
+        c["put"](qrdy, row, fx.Int32(1))
+
+
 @flyc.jit
 def _push(c, row, j, m, lat_p, sh_p):
     """This rank's latent and shared columns of owner j for ``row`` -> the owner."""
